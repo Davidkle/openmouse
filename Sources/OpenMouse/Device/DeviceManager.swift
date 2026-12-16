@@ -150,7 +150,15 @@ final class DeviceManager {
 
     // MARK: Probing
 
-    private func probe(_ transport: HIDTransport) async {
+    /// Delays between probe attempts. A receiver that was just plugged in
+    /// (e.g. through a monitor's USB hub on docking) often doesn't answer yet.
+    private static let probeRetryDelays: [Double] = [1, 2, 4, 8]
+
+    private func isCurrent(_ transport: HIDTransport) -> Bool {
+        transports[transport.registryID] === transport
+    }
+
+    private func probe(_ transport: HIDTransport, attempt: Int = 0) async {
         do {
             _ = try await transport.call(device: HIDPP.directDeviceIndex, feature: 0, function: 1, params: [0, 0, 0x5A], timeout: 1.5)
             // A HID++ 2.0 device answered directly: Bluetooth or wired.
@@ -159,11 +167,30 @@ final class DeviceManager {
             // HID++ 1.0 "invalid sub-ID" from index 0xFF: this is a receiver.
             if !receivers.contains(transport.productName) { receivers.append(transport.productName) }
             await enableReceiverNotifications(transport)
-            for index in UInt8(1)...6 {
-                await attach(transport: transport, index: index, quiet: true, probeTimeout: 0.6)
+            await attachReceiverSlots(transport)
+            // Paired mice can take a few seconds to relink after the receiver
+            // reappears; look again in case the connect notification is missed.
+            for delay in [3.0, 8.0] {
+                try? await Task.sleep(for: .seconds(delay))
+                guard isCurrent(transport), !devices.contains(where: { $0.transport === transport && $0.ready }) else { return }
+                await attachReceiverSlots(transport)
             }
         } catch {
+            guard isCurrent(transport) else { return }
+            if attempt < Self.probeRetryDelays.count {
+                try? await Task.sleep(for: .seconds(Self.probeRetryDelays[attempt]))
+                guard isCurrent(transport) else { return }
+                await probe(transport, attempt: attempt + 1)
+                return
+            }
             hidLog.error("Probe failed for \(transport.productName, privacy: .public): \(String(describing: error), privacy: .public)")
+        }
+    }
+
+    private func attachReceiverSlots(_ transport: HIDTransport) async {
+        for index in UInt8(1)...6 where isCurrent(transport) {
+            if devices.contains(where: { $0.transport === transport && $0.index == index && $0.ready }) { continue }
+            await attach(transport: transport, index: index, quiet: true, probeTimeout: 0.6)
         }
     }
 
